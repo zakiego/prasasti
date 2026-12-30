@@ -71,6 +71,23 @@ pub(crate) enum Raw {
     None,
 }
 
+/// An object from [`Document::resolve_ref`].
+pub enum Resolved<'a> {
+    Direct(&'a Object),
+    Shared(Arc<Object>),
+}
+
+impl std::ops::Deref for Resolved<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        match self {
+            Resolved::Direct(o) => o,
+            Resolved::Shared(o) => o,
+        }
+    }
+}
+
 /// A page with its inherited attributes resolved.
 #[derive(Clone, Debug)]
 pub struct PageInfo {
@@ -373,7 +390,17 @@ impl Document {
         }
     }
 
-    /// Resolve without cloning when the object is direct.
+    /// Resolve without copying anything: a direct object is borrowed, an
+    /// indirect one shared from the cache.
+    pub fn resolve_ref<'a>(&self, o: &'a Object) -> Resolved<'a> {
+        match o {
+            Object::Ref(_) => Resolved::Shared(self.resolve_arc(o)),
+            other => Resolved::Direct(other),
+        }
+    }
+
+    /// Resolve without cloning when the object is indirect. A direct object
+    /// is copied: [`Document::resolve_ref`] borrows it instead.
     pub fn resolve_arc(&self, o: &Object) -> Arc<Object> {
         match o {
             Object::Ref(r) => {
