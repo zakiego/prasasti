@@ -1003,7 +1003,7 @@ impl<'d> Interp<'d> {
         if let Some(s) = Space::of_family(name) {
             return s;
         }
-        let Some(spaces) = resources.get(b"ColorSpace").map(|o| self.doc.resolve_arc(o)) else { return Space::Other };
+        let Some(spaces) = resources.get(b"ColorSpace").map(|o| self.doc.resolve_ref(o)) else { return Space::Other };
         let Some(sd) = spaces.as_dict() else { return Space::Other };
         let Some(entry) = sd.get(name) else { return Space::Other };
         self.space_of(&self.doc.resolve(entry))
@@ -1043,11 +1043,11 @@ impl<'d> Interp<'d> {
     /// per name and content stream, without copying the resource dictionaries.
     fn lookup_ext_gstate(&self, resources: &Dict, name: &[u8]) -> ExtState {
         let none = ExtState::default();
-        let Some(states) = resources.get(b"ExtGState").map(|o| self.doc.resolve_arc(o)) else { return none };
+        let Some(states) = resources.get(b"ExtGState").map(|o| self.doc.resolve_ref(o)) else { return none };
         let Some(entry) = states.as_dict().and_then(|sd| sd.get(name)) else { return none };
-        let o = self.doc.resolve_arc(entry);
+        let o = self.doc.resolve_ref(entry);
         let Some(d) = o.as_dict() else { return none };
-        let num = |k: &[u8]| d.get(k).and_then(|v| self.doc.resolve_arc(v).as_f64()).filter(|v| v.is_finite());
+        let num = |k: &[u8]| d.get(k).and_then(|v| self.doc.resolve_ref(v).as_f64()).filter(|v| v.is_finite());
         ExtState { line_width: num(b"LW"), stroke_alpha: num(b"CA"), fill_alpha: num(b"ca") }
     }
 
@@ -1058,7 +1058,7 @@ impl<'d> Interp<'d> {
 
     fn lookup_font(&self, resources: &Dict, name: &[u8]) -> Arc<Font> {
         let fonts = match resources.get(b"Font") {
-            Some(f) => self.doc.resolve_arc(f),
+            Some(f) => self.doc.resolve_ref(f),
             None => return self.fallback.clone(),
         };
         let Some(fd) = fonts.as_dict() else { return self.fallback.clone() };
@@ -1070,7 +1070,7 @@ impl<'d> Interp<'d> {
 
     /// The MCID of the property list `name` in the resources' `/Properties`.
     fn lookup_mcid(&self, resources: &Dict, name: &[u8]) -> u32 {
-        let Some(props) = resources.get(b"Properties").map(|o| self.doc.resolve_arc(o)) else { return NO_TAG };
+        let Some(props) = resources.get(b"Properties").map(|o| self.doc.resolve_ref(o)) else { return NO_TAG };
         let Some(pd) = props.as_dict() else { return NO_TAG };
         let Some(entry) = pd.get(name) else { return NO_TAG };
         let o = self.doc.resolve(entry);
@@ -1232,7 +1232,7 @@ impl<'d> Interp<'d> {
     }
 
     fn do_xobject(&mut self, resources: &Dict, name: &[u8], depth: u32) {
-        let Some(xobjs) = resources.get(b"XObject").map(|o| self.doc.resolve_arc(o)) else { return };
+        let Some(xobjs) = resources.get(b"XObject").map(|o| self.doc.resolve_ref(o)) else { return };
         let Some(entry) = xobjs.as_dict().and_then(|xd| xd.get(name)) else { return };
         let r = entry.as_ref();
         if let Some(r) = r {
@@ -1240,7 +1240,7 @@ impl<'d> Interp<'d> {
                 return;
             }
         }
-        let obj = self.doc.resolve_arc(entry);
+        let obj = self.doc.resolve_ref(entry);
         let Some(stream) = obj.as_stream() else { return };
         if stream.dict.get_name(b"Subtype") != Some(&b"Form"[..]) {
             return;
@@ -1260,7 +1260,7 @@ impl<'d> Interp<'d> {
             }
             _ => IDENTITY,
         };
-        let form_res = stream.dict.get(b"Resources").map(|o| self.doc.resolve_arc(o));
+        let form_res = stream.dict.get(b"Resources").map(|o| self.doc.resolve_ref(o));
         let saved = self.gs.clone();
         let saved_tm = (self.tm, self.tlm);
         // A form painted inside an MCID or an artifact belongs to it. One
