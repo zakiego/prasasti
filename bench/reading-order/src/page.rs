@@ -471,11 +471,14 @@ impl Page {
             before,
             after,
         } = self;
+        // `shown` and `fonts` are only filled for spans, never here
         let PageRuns {
             text,
             runs,
             rules,
             marks,
+            shown: _,
+            fonts: _,
         } = runs;
         s.clear();
         let _ = write!(s, "{cluster}\n{desc}\n{text}\n");
@@ -520,6 +523,8 @@ impl Page {
                     runs,
                     rules,
                     marks,
+                    shown: _,
+                    fonts: _,
                 } = n;
                 let _ = write!(s, "{side} {k}\n{text}\n");
                 for r in runs {
@@ -647,6 +652,8 @@ impl Page {
             runs,
             rules: _,
             marks: _,
+            shown: _,
+            fonts: _,
         } = &*runs;
         let longest = truths
             .iter()

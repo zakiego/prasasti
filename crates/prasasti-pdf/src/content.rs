@@ -23,6 +23,10 @@ pub struct ContentLexer<'a> {
     pub pos: usize,
     pub scratch: Vec<u8>,
     pub operands: Vec<Operand>,
+    /// Where the last operator's first operand (or the operator itself, when
+    /// it has none) starts: with `pos` after [`ContentLexer::next_op`], the
+    /// byte range of the whole operation.
+    pub op_start: usize,
 }
 
 pub enum Token<'a> {
@@ -32,7 +36,7 @@ pub enum Token<'a> {
 
 impl<'a> ContentLexer<'a> {
     pub fn new(d: &'a [u8]) -> Self {
-        ContentLexer { d, pos: 0, scratch: Vec::with_capacity(256), operands: Vec::with_capacity(16) }
+        ContentLexer { d, pos: 0, scratch: Vec::with_capacity(256), operands: Vec::with_capacity(16), op_start: usize::MAX }
     }
 
     pub fn data(&self) -> &'a [u8] {
@@ -49,6 +53,7 @@ impl<'a> ContentLexer<'a> {
     pub fn reset(&mut self) {
         self.operands.clear();
         self.scratch.clear();
+        self.op_start = usize::MAX;
     }
 
     /// Read operands until the next operator; returns the operator.
@@ -73,6 +78,9 @@ impl<'a> ContentLexer<'a> {
             self.pos = i;
             if i >= n {
                 return Token::Eof;
+            }
+            if self.op_start == usize::MAX {
+                self.op_start = i;
             }
             let b = d[i];
             match b {
@@ -187,6 +195,21 @@ mod tests {
         assert_eq!(ops[1].1, 2);
         assert_eq!(ops[2].1, 6);
         assert_eq!(ops[4].1, 5);
+    }
+
+    #[test]
+    fn operation_ranges() {
+        let src = b"BT /F1 12 Tf\n(Hi) Tj [(A) -250 (B)] TJ ET";
+        let mut lx = ContentLexer::new(src);
+        let mut got = Vec::new();
+        loop {
+            lx.reset();
+            match lx.next_op() {
+                Token::Op(_) => got.push(std::str::from_utf8(&src[lx.op_start..lx.pos]).unwrap().to_string()),
+                Token::Eof => break,
+            }
+        }
+        assert_eq!(got, ["BT", "/F1 12 Tf", "(Hi) Tj", "[(A) -250 (B)] TJ", "ET"]);
     }
 
     #[test]
