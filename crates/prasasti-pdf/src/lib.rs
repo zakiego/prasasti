@@ -676,6 +676,38 @@ mod tests {
     }
 
     #[test]
+    fn damaged_object_stream_naming_huge_objects() {
+        // The object stream's header turns to garbage after its two real
+        // entries and names object 2,859,647,208. Recovery once made a table
+        // entry for every number below it: 16 seconds and 4 GB of memory.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/damaged-objstm.pdf");
+        let doc = Document::open(path).unwrap();
+        assert!(doc.was_recovered());
+        assert!(doc.xref_len() < 100, "object table of {} entries", doc.xref_len());
+        assert_eq!(doc.extract_text(), vec!["Damaged but readable".to_string()]);
+    }
+
+    #[test]
+    fn object_numbers_past_the_limit_are_ignored() {
+        // an xref stream whose /Index starts at a huge object number
+        let mut pdf = make_pdf(&["BT /F1 12 Tf 72 700 Td (Still here) Tj ET"]);
+        let pos = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
+        pdf.truncate(pos);
+        let xref_at = pdf.len();
+        let row = [1u8, 0, 0, 0];
+        let dict = format!(
+            "7 0 obj\n<< /Type /XRef /Size 4000000001 /Index [4000000000 1] /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+            row.len()
+        );
+        pdf.extend_from_slice(dict.as_bytes());
+        pdf.extend_from_slice(&row);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+        let doc = Document::from_bytes(pdf).unwrap();
+        assert!(doc.xref_len() < 100, "object table of {} entries", doc.xref_len());
+        assert_eq!(doc.extract_text(), vec!["Still here".to_string()]);
+    }
+
+    #[test]
     fn truncated_file_still_yields_pages() {
         let pdf = make_pdf(&[
             "BT /F1 12 Tf 72 700 Td (Page one text) Tj ET",

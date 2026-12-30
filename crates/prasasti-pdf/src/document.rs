@@ -21,6 +21,12 @@ use crate::text::PageRuns;
 /// each (16 pages of runs is 1 to 2 MB).
 const AHEAD_PAGES: usize = 16;
 
+/// The largest object number read. It is the PDF 1.7 implementation limit
+/// (Annex C), and it bounds the tables kept per object: a damaged object
+/// stream or xref section that names object 2,859,647,208 must not make the
+/// reader allocate an entry for every number below it.
+pub(crate) const MAX_OBJECT_NUM: usize = 8_388_607;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum XrefEntry {
     Free,
@@ -470,7 +476,10 @@ impl Document {
             let Some(objnum) = p.uint() else { break };
             p.skip_ws();
             let Some(off) = p.uint() else { break };
-            entries.push((objnum as u32, first + off as usize));
+            if objnum > MAX_OBJECT_NUM as u64 {
+                break;
+            }
+            entries.push((objnum as u32, first.saturating_add(off as usize)));
         }
         let mut offsets: Vec<usize> = entries.iter().map(|e| e.1).collect();
         offsets.sort_unstable();
@@ -835,7 +844,9 @@ fn read_xref_chain(d: &[u8], header_offset: usize) -> Result<(Vec<XrefEntry>, Di
         }
     }
     let trailer = trailer.ok_or_else(|| Error::Parse("no trailer".into()))?;
-    let size = trailer.get_i64(b"Size").unwrap_or(0).clamp(0, 50_000_000) as usize;
+    // Objects below /Size that no section lists are free. A /Size larger
+    // than the file has bytes is a lie, not a reason to allocate.
+    let size = trailer.get_i64(b"Size").unwrap_or(0).clamp(0, MAX_OBJECT_NUM as i64 + 1).min(d.len() as i64) as usize;
     let mut out: Vec<XrefEntry> = entries.into_iter().map(|e| e.unwrap_or(XrefEntry::Free)).collect();
     if out.len() < size {
         out.resize(size, XrefEntry::Free);
@@ -869,7 +880,7 @@ fn search_xref_near(d: &[u8], off: usize) -> Option<usize> {
 }
 
 fn set_entry(entries: &mut Vec<Option<XrefEntry>>, num: usize, e: XrefEntry) {
-    if num > 50_000_000 {
+    if num > MAX_OBJECT_NUM {
         return;
     }
     if entries.len() <= num {
@@ -1023,7 +1034,7 @@ fn scan_objects(d: &[u8]) -> (HashMap<u32, XrefEntry>, Option<Dict>) {
         }
         let num: u64 = std::str::from_utf8(&d[i..num_end]).ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let gen: u64 = std::str::from_utf8(&d[gen_start..gen_end]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        if num > 50_000_000 {
+        if num > MAX_OBJECT_NUM as u64 {
             continue;
         }
         index.insert(num as u32, XrefEntry::Offset(i, gen.min(65535) as u16));
@@ -1040,12 +1051,16 @@ fn scan_objects(d: &[u8]) -> (HashMap<u32, XrefEntry>, Option<Dict>) {
         let StreamData::Range(a, b) = s.data else { continue };
         let data = filters::decode_all(&s.dict, &d[a..b], &|o| o.clone());
         let n = s.dict.get_i64(b"N").unwrap_or(0).max(0) as usize;
+        let first = s.dict.get_i64(b"First").unwrap_or(0).max(0) as usize;
         let mut p = Parser::new(&data, 0);
         for i in 0..n {
             p.skip_ws();
             let Some(objnum) = p.uint() else { break };
             p.skip_ws();
-            if p.uint().is_none() {
+            let Some(off) = p.uint() else { break };
+            // A damaged stream decodes to garbage past the damage: stop at
+            // the first pair that can't be an object of this stream.
+            if objnum > MAX_OBJECT_NUM as u64 || (first > 0 && (p.pos > first || (first as u64).saturating_add(off) >= data.len() as u64)) {
                 break;
             }
             index.entry(objnum as u32).or_insert(XrefEntry::Compressed(stm, i as u32));
