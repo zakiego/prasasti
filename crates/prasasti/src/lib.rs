@@ -391,6 +391,27 @@ impl Document {
         }
     }
 
+    /// The lines of one page (0-based) in reading order, each a list of
+    /// styled spans: see [`prasasti_pdf::Document::page_spans`]. PDF only.
+    #[cfg(feature = "pdf")]
+    pub fn page_spans(&self, index: usize) -> Result<Vec<prasasti_pdf::Line>> {
+        match &self.inner {
+            Inner::Pdf(d) => Ok(d.page_spans(index)?),
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(format!("spans need a PDF, not {}", self.format()))),
+        }
+    }
+
+    /// The boxes and rotation of one page (0-based). PDF only.
+    #[cfg(feature = "pdf")]
+    pub fn page_box(&self, index: usize) -> Result<prasasti_pdf::PageBox> {
+        match &self.inner {
+            Inner::Pdf(d) => Ok(d.page_box(index)?),
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(format!("page boxes need a PDF, not {}", self.format()))),
+        }
+    }
+
     /// The PDF document, when this is a PDF.
     #[cfg(feature = "pdf")]
     pub fn as_pdf(&self) -> Option<&prasasti_pdf::Document> {
@@ -430,5 +451,19 @@ mod tests {
         assert_eq!(txt.page_count(), 2);
         assert_eq!(txt.page_text(1).unwrap(), "page two");
         assert!(matches!(Document::from_bytes(vec![0, 1, 2, 3]), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn spans_and_page_boxes() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let pdf = Document::open(fixtures.join("hello.pdf")).unwrap();
+        let lines = pdf.page_spans(0).unwrap();
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Hello world", "Second line"]);
+        assert_eq!(lines[0].spans[0].font, "Helvetica");
+        assert_eq!(pdf.page_box(0).unwrap().width, 612.0);
+        assert!(matches!(pdf.page_spans(9), Err(Error::PageOutOfRange(9))));
+        let txt = Document::from_bytes(b"plain".to_vec()).unwrap();
+        assert!(matches!(txt.page_spans(0), Err(Error::Unsupported(_))));
+        assert!(matches!(txt.page_box(0), Err(Error::Unsupported(_))));
     }
 }

@@ -96,3 +96,25 @@ test("order", () => {
   assert.throws(() => doc.text(1, ""));
   assert.throws(() => doc.pageText(0, "Auto"));
 });
+
+test("spans and page boxes", () => {
+  const doc = Document.open(hello);
+  const lines = doc.spans(0);
+  assert.deepEqual(lines.map((l) => l.text), ["Hello world", "Second line"]);
+  const span = lines[0].spans[0];
+  assert.equal(span.text, "Hello world");
+  assert.equal(span.font, "Helvetica");
+  assert.equal(span.size, 12);
+  assert.equal(span.color, 0);
+  assert.equal(span.renderMode, 0);
+  assert.equal(span.invisible, false);
+  assert.deepEqual(span.origin, [72, 700]);
+  assert.deepEqual(span.dir, [1, 0]);
+  assert.deepEqual(span.op.stream, { num: 5, gen: 0 });
+  const bytes = readFileSync(hello);
+  const data = bytes.subarray(bytes.indexOf("stream\n") + 7);
+  assert.equal(data.subarray(span.op.start, span.op.end).toString(), "(Hello world) Tj");
+  assert.deepEqual(doc.pageBox(1), { mediaBox: [0, 0, 612, 792], cropBox: [0, 0, 612, 792], rotate: 0, width: 612, height: 792 });
+  assert.throws(() => doc.spans(5));
+  assert.throws(() => Document.fromBuffer(Buffer.from("plain text")).spans(0));
+});

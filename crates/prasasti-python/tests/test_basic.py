@@ -90,3 +90,33 @@ def test_order(tmp_path):
     for call in (lambda: doc.extract_text(order="sideways"), lambda: doc.text(order=""), lambda: doc.page_text(0, order="Auto"), lambda: prasasti.extract_text(path, order="x")):
         with pytest.raises(ValueError):
             call()
+
+
+def test_spans_and_page_boxes():
+    doc = prasasti.Document(FIXTURES / "hello.pdf")
+    lines = doc.spans(0)
+    assert [line["text"] for line in lines] == ["Hello world", "Second line"]
+    span = lines[0]["spans"][0]
+    assert span["text"] == "Hello world"
+    assert span["font"] == "Helvetica"
+    assert span["size"] == 12.0
+    assert span["color"] == 0
+    assert span["origin"] == (72.0, 700.0)
+    assert span["dir"] == (1.0, 0.0)
+    assert not span["bold"] and not span["invisible"]
+    assert span["render_mode"] == 0
+    x0, y0, x1, y1 = span["bbox"]
+    assert x0 == 72.0 and y0 < 700.0 < y1 and x1 > x0
+    op = span["op"]
+    assert op["stream"] == (5, 0)
+    content = (FIXTURES / "hello.pdf").read_bytes()
+    stream = content[content.index(b"stream\n") + 7 :]
+    assert stream[op["start"] : op["end"]] == b"(Hello world) Tj"
+    assert doc.page_box(0) == {"media_box": (0.0, 0.0, 612.0, 792.0), "crop_box": (0.0, 0.0, 612.0, 792.0), "rotate": 0, "width": 612.0, "height": 792.0}
+    assert doc.page_size(1) == (612.0, 792.0)
+    with pytest.raises(IndexError):
+        doc.spans(5)
+    with pytest.raises(IndexError):
+        doc.page_box(5)
+    with pytest.raises(ValueError):
+        prasasti.Document(b"plain text").spans(0)

@@ -671,6 +671,14 @@ pub(crate) fn layout_spans(page: &PageRuns) -> (String, Vec<Span>) {
     (out, spans)
 }
 
+/// [`layout_among`], and where each run's text landed, in output order.
+pub(crate) fn layout_among_spans(page: &PageRuns, window: &[&Edge], at: usize) -> (String, Vec<Span>) {
+    let mut spans = Vec::with_capacity(page.runs.len());
+    let f = furniture(window, at);
+    let out = if f.is_empty() { layout_with(page, Some(&mut spans)) } else { layout_full(page, Some(&mut spans), Some(&f)) };
+    (out, spans)
+}
+
 fn layout_with(page: &PageRuns, spans: Option<&mut Vec<Span>>) -> String {
     layout_full(page, spans, None)
 }

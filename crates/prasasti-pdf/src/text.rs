@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::content::{ContentLexer, Operand, Token};
-use crate::document::{Document, PageInfo};
+use crate::document::{ContentPart, Document, PageInfo};
 use crate::font::{Font, load_font};
 use crate::object::{Dict, Object, ObjRef};
 
@@ -83,6 +83,45 @@ pub struct PageRuns {
     /// Where the marked-content sequence changes, in text order. Runs are
     /// merged across sequences, so a mark can fall inside a run.
     pub marks: Vec<Mark>,
+    /// The text of each text-showing operation in its style, in text order:
+    /// filled only by [`page_runs_shown`]. A run is one or more of these.
+    pub shown: Vec<Shown>,
+    /// The fonts `shown` points at.
+    pub fonts: Vec<Arc<Font>>,
+}
+
+/// Text drawn by one text-showing operation (`Tj`, `TJ`, `'`, `"`) along
+/// one baseline, with everything known of how it looks. A `TJ` whose pieces
+/// are spaced apart is several of these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    /// Range in the page text.
+    pub start: u32,
+    pub end: u32,
+    /// Start and end of the baseline in user space, rise included.
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// One font size "up" from the baseline, in user space: the text
+    /// matrix's y axis times the size.
+    pub up: [f32; 2],
+    /// Font size in user space.
+    pub size: f32,
+    /// Index into [`PageRuns::fonts`].
+    pub font: u32,
+    /// Fill colour as 0xRRGGBB.
+    pub color: u32,
+    /// Text render mode (`Tr`): 0 fill, 1 stroke, 2 both, 3 invisible, 4 to 7
+    /// the same and add to the clip.
+    pub render: u8,
+    /// Text rise (`Ts`) in user space.
+    pub rise: f32,
+    /// The content stream that drew it (`None`: a direct stream) and the
+    /// byte range of the operation, operands included, in its decoded data.
+    pub stream: Option<ObjRef>,
+    pub op_start: u32,
+    pub op_end: u32,
 }
 
 #[derive(Clone)]
@@ -103,23 +142,62 @@ struct GState {
     fill_alpha: f64,
     /// The clip, when it is known to be a rectangle: x0, y0, x1, y1.
     clip: Option<[f64; 4]>,
+    /// Text render mode (`Tr`).
+    render: u8,
 }
 
-/// What is known of a colour: its space, and whether it is white.
+/// What is known of a colour: its space, whether it is white, and about
+/// what it looks like on screen.
 #[derive(Clone, Copy)]
 struct Paint {
     space: Space,
     white: bool,
+    /// 0xRRGGBB.
+    rgb: u32,
 }
 
 impl Paint {
-    const BLACK_GRAY: Paint = Paint { space: Space::Gray, white: false };
+    const BLACK_GRAY: Paint = Paint { space: Space::Gray, white: false, rgb: 0 };
 
     fn new(space: Space) -> Paint {
         // every space starts at a colour that isn't white (black, tint 1, no
         // pattern), but the /None separation paints nothing at all
-        Paint { space, white: space == Space::Invisible }
+        Paint { space, white: space == Space::Invisible, rgb: 0 }
     }
+
+    /// Set from the numbers of a colour operator.
+    fn set(&mut self, v: &[f64]) {
+        self.white = self.space.white(v);
+        self.rgb = self.space.rgb(v);
+    }
+}
+
+/// 0xRRGGBB of components in 0..1.
+fn pack(r: f64, g: f64, b: f64) -> u32 {
+    let c = |v: f64| if v.is_finite() { (v.clamp(0.0, 1.0) * 255.0).round() as u32 } else { 0 };
+    (c(r) << 16) | (c(g) << 8) | c(b)
+}
+
+fn gray(g: f64) -> u32 {
+    pack(g, g, g)
+}
+
+fn cmyk(c: f64, m: f64, y: f64, k: f64) -> u32 {
+    pack((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k))
+}
+
+/// CIE L*a*b* (D50, as PDF's default white point is near it) to sRGB.
+fn lab(l: f64, a: f64, b: f64) -> u32 {
+    let fy = (l + 16.0) / 116.0;
+    let (fx, fz) = (fy + a / 500.0, fy - b / 200.0);
+    let inv = |t: f64| if t > 6.0 / 29.0 { t * t * t } else { 3.0 * (6.0f64 / 29.0).powi(2) * (t - 4.0 / 29.0) };
+    let (x, y, z) = (0.9642 * inv(fx), inv(fy), 0.8249 * inv(fz));
+    // Bradford-adapted D50 XYZ to linear sRGB
+    let r = 3.1339 * x - 1.6169 * y - 0.4906 * z;
+    let g = -0.9788 * x + 1.9161 * y + 0.0335 * z;
+    let bl = 0.0719 * x - 0.2290 * y + 1.4052 * z;
+    let gamma = |c: f64| if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.max(0.0).powf(1.0 / 2.4) - 0.055 };
+    pack(gamma(r), gamma(g), gamma(bl))
 }
 
 /// A colour space, as far as telling white from not white goes.
@@ -160,6 +238,28 @@ impl Space {
         }
     }
 
+    /// About what the components of `sc`/`scn` look like, as 0xRRGGBB.
+    /// Separation and DeviceN tints are taken as ink on white; a pattern,
+    /// whose look isn't known, as black.
+    fn rgb(self, v: &[f64]) -> u32 {
+        let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        match self {
+            Space::Gray => gray(at(0)),
+            Space::Rgb => pack(at(0), at(1), at(2)),
+            Space::Cmyk => cmyk(at(0), at(1), at(2), at(3)),
+            Space::Tint => gray(1.0 - v.iter().copied().fold(0.0, f64::max)),
+            Space::Pattern => 0,
+            Space::Lab => lab(at(0), at(1), at(2)),
+            Space::Invisible => 0xFFFFFF,
+            Space::Other => match v.len() {
+                1 => gray(at(0)),
+                3 => pack(at(0), at(1), at(2)),
+                4 => cmyk(at(0), at(1), at(2), at(3)),
+                _ => 0,
+            },
+        }
+    }
+
     fn of_family(name: &[u8]) -> Option<Space> {
         Some(match name {
             b"DeviceGray" | b"G" | b"CalGray" => Space::Gray,
@@ -191,6 +291,7 @@ impl Default for GState {
             stroke_alpha: 1.0,
             fill_alpha: 1.0,
             clip: None,
+            render: 0,
         }
     }
 }
@@ -227,6 +328,15 @@ struct Interp<'d> {
     /// [`MAX_PAGE_WORK`].
     work: u64,
     budget: u64,
+    /// Recording [`Shown`] pieces (see [`page_runs_shown`]).
+    record: bool,
+    /// The parts of the page's content, to tell which stream an operation
+    /// of the page is in.
+    parts: Vec<ContentPart>,
+    /// The form whose content is being read (`None` on the page itself).
+    form: Option<Option<ObjRef>>,
+    /// Byte range of the operation being read.
+    op: (usize, usize),
 }
 
 /// The most work one page may take: one unit per operator, plus one per 16
@@ -268,11 +378,21 @@ pub fn page_runs(doc: &Document, page: &PageInfo) -> PageRuns {
     page_runs_within(doc, page, MAX_PAGE_WORK)
 }
 
+/// [`page_runs`], and the text of each operation in its style
+/// ([`PageRuns::shown`]).
+pub fn page_runs_shown(doc: &Document, page: &PageInfo) -> PageRuns {
+    read_page(doc, page, MAX_PAGE_WORK, true)
+}
+
 /// [`page_runs`] with `budget` in place of [`MAX_PAGE_WORK`].
 pub(crate) fn page_runs_within(doc: &Document, page: &PageInfo, budget: u64) -> PageRuns {
+    read_page(doc, page, budget, false)
+}
+
+fn read_page(doc: &Document, page: &PageInfo, budget: u64, record: bool) -> PageRuns {
     #[cfg(test)]
     READS.with(|r| r.set(r.get() + 1));
-    let content = doc.page_content(page);
+    let (content, parts) = if record { doc.page_content_parts(page) } else { (doc.page_content(page), Vec::new()) };
     let mut it = Interp {
         doc,
         gs: GState::default(),
@@ -284,6 +404,8 @@ pub(crate) fn page_runs_within(doc: &Document, page: &PageInfo, budget: u64) -> 
             runs: Vec::with_capacity(64),
             rules: Vec::new(),
             marks: Vec::new(),
+            shown: Vec::new(),
+            fonts: Vec::new(),
         },
         fallback: Arc::new(Font::fallback()),
         forms: Vec::new(),
@@ -298,6 +420,10 @@ pub(crate) fn page_runs_within(doc: &Document, page: &PageInfo, budget: u64) -> 
         raw: Vec::new(),
         work: 0,
         budget,
+        record,
+        parts,
+        form: None,
+        op: (0, 0),
     };
     let empty = Dict::new();
     let res = page.resources.as_ref().unwrap_or(&empty);
@@ -372,6 +498,17 @@ struct ExtState {
     line_width: Option<f64>,
     stroke_alpha: Option<f64>,
     fill_alpha: Option<f64>,
+}
+
+/// Whether `run` continues `prev` seamlessly: right after it in the text,
+/// on its baseline, where it ended, at its size, both horizontal.
+fn continues(prev: &Run, run: &Run) -> bool {
+    prev.end == run.start
+        && (prev.size - run.size).abs() < 0.01 * run.size.max(1.0)
+        && (prev.y1 - run.y0).abs() < 0.01 * run.size.max(1.0)
+        && (prev.x1 - run.x0).abs() < 0.05 * run.size.max(1.0)
+        && (prev.y0 - prev.y1).abs() < 1e-3
+        && (run.y0 - run.y1).abs() < 1e-3
 }
 
 struct ResCache {
@@ -467,7 +604,13 @@ impl<'d> Interp<'d> {
                 b"Tz" => self.gs.hscale = tail(1)[0] / 100.0,
                 b"TL" => self.gs.leading = tail(1)[0],
                 b"Ts" => self.gs.rise = tail(1)[0],
-                b"Tr" | b"Tk" => {}
+                b"Tr" => {
+                    let v = tail(1)[0];
+                    if (0.0..=7.0).contains(&v) {
+                        self.gs.render = v as u8;
+                    }
+                }
+                b"Tk" => {}
                 b"Td" => {
                     let t = tail(2);
                     self.tlm = mul(&[1.0, 0.0, 0.0, 1.0, t[0], t[1]], &self.tlm);
@@ -486,17 +629,20 @@ impl<'d> Interp<'d> {
                 }
                 b"T*" => self.next_line(),
                 b"Tj" => {
+                    self.op = (lx.op_start, lx.pos);
                     if let Some(Operand::Str(a, b)) = ops.iter().rev().find(|o| matches!(o, Operand::Str(..))) {
                         self.show(lx.bytes(*a, *b));
                     }
                 }
                 b"'" => {
+                    self.op = (lx.op_start, lx.pos);
                     self.next_line();
                     if let Some(Operand::Str(a, b)) = ops.iter().rev().find(|o| matches!(o, Operand::Str(..))) {
                         self.show(lx.bytes(*a, *b));
                     }
                 }
                 b"\"" => {
+                    self.op = (lx.op_start, lx.pos);
                     if ops.len() >= 3 {
                         self.gs.word_spacing = num(ops.len() - 3);
                         self.gs.char_spacing = num(ops.len() - 2);
@@ -507,6 +653,7 @@ impl<'d> Interp<'d> {
                     }
                 }
                 b"TJ" => {
+                    self.op = (lx.op_start, lx.pos);
                     for o in ops.iter() {
                         match *o {
                             Operand::Str(a, b) => self.show(lx.bytes(a, b)),
@@ -663,7 +810,8 @@ impl<'d> Interp<'d> {
                         _ => (Space::Cmyk, 4),
                     };
                     let t = tail(k);
-                    let paint = Paint { space, white: space.white(&t[..k]) };
+                    let mut paint = Paint::new(space);
+                    paint.set(&t[..k]);
                     if op[0].is_ascii_uppercase() {
                         self.gs.stroke = paint;
                     } else {
@@ -695,7 +843,7 @@ impl<'d> Interp<'d> {
                     // a pattern name in the operands: not white
                     let nums = ops.iter().all(|o| matches!(o, Operand::Num(_)));
                     let paint = if op[0] == b'S' { &mut self.gs.stroke } else { &mut self.gs.fill };
-                    paint.white = nums && ops.len() <= 32 && {
+                    if nums && ops.len() <= 32 {
                         let v: Vec<f64> = ops
                             .iter()
                             .map(|o| match o {
@@ -703,8 +851,12 @@ impl<'d> Interp<'d> {
                                 _ => 0.0,
                             })
                             .collect();
-                        paint.space.white(&v)
-                    };
+                        paint.set(&v);
+                    } else {
+                        // a pattern, maybe with components for an uncoloured one
+                        paint.white = false;
+                        paint.rgb = 0;
+                    }
                 }
                 b"BI" => {}
                 b"ID" => lx.skip_inline_image(),
@@ -1000,15 +1152,29 @@ impl<'d> Interp<'d> {
             size: if fsize.is_finite() && fsize > 0.0 { fsize } else { 1.0 },
             space: if space.is_finite() && space > 0.0 { space } else { fsize * 0.25 },
         };
+        if self.record {
+            let shown = Shown {
+                start: run.start,
+                end: run.end,
+                x0: run.x0,
+                y0: run.y0,
+                x1: run.x1,
+                y1: run.y1,
+                up: [(m[2] * size) as f32, (m[3] * size) as f32],
+                size: run.size,
+                font: self.font_index(&font),
+                color: self.gs.fill.rgb,
+                render: self.gs.render,
+                rise: (self.gs.rise * vscale) as f32,
+                stream: None,
+                op_start: 0,
+                op_end: 0,
+            };
+            self.record_shown(shown);
+        }
         // Extend the previous run when this one continues it seamlessly.
         if let Some(prev) = self.out.runs.last_mut() {
-            if prev.end as usize == text_start
-                && (prev.size - run.size).abs() < 0.01 * run.size.max(1.0)
-                && (prev.y1 - run.y0).abs() < 0.01 * run.size.max(1.0)
-                && (prev.x1 - run.x0).abs() < 0.05 * run.size.max(1.0)
-                && (prev.y0 - prev.y1).abs() < 1e-3
-                && (run.y0 - run.y1).abs() < 1e-3
-            {
+            if continues(prev, &run) {
                 prev.end = run.end;
                 prev.x1 = run.x1;
                 prev.y1 = run.y1;
@@ -1019,6 +1185,50 @@ impl<'d> Interp<'d> {
         if self.out.runs.len() >= MAX_PAGE_RUNS {
             self.work = self.budget;
         }
+    }
+
+    /// The index of `font` in the page's fonts, added when new.
+    fn font_index(&mut self, font: &Arc<Font>) -> u32 {
+        let fonts = &mut self.out.fonts;
+        match fonts.iter().rposition(|f| Arc::ptr_eq(f, font)) {
+            Some(i) => i as u32,
+            None => {
+                fonts.push(font.clone());
+                (fonts.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Keep `s` with the stream and range of the current operation: as an
+    /// extension of the last piece when it is the same operation and `s`
+    /// continues it seamlessly, so that each run is whole pieces.
+    fn record_shown(&mut self, mut s: Shown) {
+        let (a, b) = self.op;
+        let (stream, a, b) = match self.form {
+            Some(f) => (f, a, b),
+            None => {
+                // the part holding the operator; operands before it in an
+                // earlier part are cut off
+                let i = self.parts.partition_point(|p| p.end < b).min(self.parts.len().saturating_sub(1));
+                match self.parts.get(i) {
+                    Some(p) => (p.stream, a.max(p.start) - p.start, b.min(p.end).max(p.start) - p.start),
+                    None => (None, a, b),
+                }
+            }
+        };
+        s.stream = stream;
+        s.op_start = a as u32;
+        s.op_end = b as u32;
+        if let Some(prev) = self.out.shown.last_mut() {
+            let as_run = |x: &Shown| Run { start: x.start, end: x.end, x0: x.x0, y0: x.y0, x1: x.x1, y1: x.y1, size: x.size, space: 0.0 };
+            if prev.stream == s.stream && prev.op_start == s.op_start && prev.font == s.font && continues(&as_run(prev), &as_run(&s)) {
+                prev.end = s.end;
+                prev.x1 = s.x1;
+                prev.y1 = s.y1;
+                return;
+            }
+        }
+        self.out.shown.push(s);
     }
 
     fn do_xobject(&mut self, resources: &Dict, name: &[u8], depth: u32) {
@@ -1080,10 +1290,12 @@ impl<'d> Interp<'d> {
         if let Some(r) = r {
             self.forms.push(r);
         }
+        let saved_form = self.form.replace(r);
         match form_res.as_deref().and_then(|o| o.as_dict()) {
             Some(fr) => self.run(&content, fr, depth + 1),
             None => self.run(&content, resources, depth + 1),
         }
+        self.form = saved_form;
         if r.is_some() {
             self.forms.pop();
         }

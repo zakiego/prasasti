@@ -95,7 +95,20 @@ pub struct PageInfo {
     pub obj: Option<ObjRef>,
     pub resources: Option<Dict>,
     pub media_box: [f64; 4],
+    /// The visible part of the page: `/CropBox` (inherited) cut to the media
+    /// box, or the media box when there is none.
+    pub crop_box: [f64; 4],
     pub rotate: i32,
+}
+
+/// One content stream of a page, inside the bytes [`Document::page_content_parts`]
+/// joins: `start..end` there is the stream's decoded data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentPart {
+    /// The stream object, or `None` for a direct stream.
+    pub stream: Option<ObjRef>,
+    pub start: usize,
+    pub end: usize,
 }
 
 thread_local! {
@@ -676,12 +689,13 @@ impl Document {
         struct Inh {
             resources: Option<Dict>,
             media_box: Option<[f64; 4]>,
+            crop_box: Option<[f64; 4]>,
             rotate: Option<i32>,
         }
         let mut seen: HashSet<ObjRef> = HashSet::new();
         // explicit stack of (node, inherited); children pushed in reverse
         let mut stack: Vec<(Object, Arc<Inh>)> =
-            vec![(root.clone(), Arc::new(Inh { resources: None, media_box: None, rotate: None }))];
+            vec![(root.clone(), Arc::new(Inh { resources: None, media_box: None, crop_box: None, rotate: None }))];
         while let Some((node_ref, inh)) = stack.pop() {
             let r = node_ref.as_ref();
             if let Some(r) = r {
@@ -698,20 +712,23 @@ impl Document {
                 None => inh.resources.clone(),
             };
             let media_box = d.get(b"MediaBox").and_then(|m| self.rect(m)).or(inh.media_box);
+            let crop_box = d.get(b"CropBox").and_then(|m| self.rect(m)).or(inh.crop_box);
             let rotate = d.get(b"Rotate").map(|o| self.resolve(o)).and_then(|o| o.as_i64()).map(|v| v as i32).or(inh.rotate);
             if is_pages {
-                let inh2 = Arc::new(Inh { resources, media_box, rotate });
+                let inh2 = Arc::new(Inh { resources, media_box, crop_box, rotate });
                 if let Some(Object::Array(kids)) = kids {
                     for k in kids.iter().rev() {
                         stack.push((k.clone(), inh2.clone()));
                     }
                 }
             } else {
+                let media_box = media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 out.push(PageInfo {
                     dict: d.clone(),
                     obj: r,
                     resources,
-                    media_box: media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]),
+                    media_box,
+                    crop_box: crop_to(crop_box, &media_box),
                     rotate: rotate.unwrap_or(0),
                 });
             }
@@ -741,7 +758,9 @@ impl Document {
                 if d.is_type(b"Page") {
                     let resources = d.get(b"Resources").and_then(|x| self.resolve(x).as_dict().cloned());
                     let media_box = d.get(b"MediaBox").and_then(|m| self.rect(m)).unwrap_or([0.0, 0.0, 612.0, 792.0]);
-                    out.push(PageInfo { dict: d.clone(), obj: Some(r), resources, media_box, rotate: 0 });
+                    let crop_box = crop_to(d.get(b"CropBox").and_then(|m| self.rect(m)), &media_box);
+                    let rotate = d.get(b"Rotate").map(|o| self.resolve(o)).and_then(|o| o.as_i64()).unwrap_or(0) as i32;
+                    out.push(PageInfo { dict: d.clone(), obj: Some(r), resources, media_box, crop_box, rotate });
                 }
             }
         }
@@ -763,27 +782,54 @@ impl Document {
 
     /// Decoded content stream of a page (all parts concatenated).
     pub fn page_content(&self, page: &PageInfo) -> Vec<u8> {
-        let Some(c) = page.dict.get(b"Contents") else { return Vec::new() };
+        self.page_content_parts(page).0
+    }
+
+    /// [`Document::page_content`], and where each stream's data sits in it.
+    /// Parts are joined with a newline, which belongs to no part.
+    pub fn page_content_parts(&self, page: &PageInfo) -> (Vec<u8>, Vec<ContentPart>) {
+        let Some(c) = page.dict.get(b"Contents") else { return (Vec::new(), Vec::new()) };
+        let top = c.as_ref();
         let c = self.resolve_arc(c);
         match &*c {
-            Object::Stream(s) => self.decode_stream(s),
-            Object::Array(parts) => {
+            Object::Stream(s) => {
+                let data = self.decode_stream(s);
+                let part = ContentPart { stream: top, start: 0, end: data.len() };
+                (data, vec![part])
+            }
+            Object::Array(items) => {
                 let mut out = Vec::new();
-                for p in parts {
+                let mut parts = Vec::with_capacity(items.len());
+                for p in items {
+                    let r = p.as_ref();
                     let p = self.resolve_arc(p);
                     if let Some(s) = p.as_stream() {
+                        let start = out.len();
                         out.extend_from_slice(&self.decode_stream(s));
+                        parts.push(ContentPart { stream: r, start, end: out.len() });
                         out.push(b'\n');
                     }
                 }
-                out
+                (out, parts)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         }
     }
 
     pub(crate) fn xref_len(&self) -> usize {
         self.xref.len()
+    }
+}
+
+/// `crop` cut to `media`; the media box when there is no crop box or the
+/// two don't overlap.
+fn crop_to(crop: Option<[f64; 4]>, media: &[f64; 4]) -> [f64; 4] {
+    match crop {
+        Some(c) => {
+            let r = [c[0].max(media[0]), c[1].max(media[1]), c[2].min(media[2]), c[3].min(media[3])];
+            if r[2] > r[0] && r[3] > r[1] { r } else { *media }
+        }
+        None => *media,
     }
 }
 

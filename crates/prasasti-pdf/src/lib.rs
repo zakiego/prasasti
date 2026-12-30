@@ -30,13 +30,15 @@ pub mod lex;
 pub mod object;
 pub mod parser;
 pub mod repeats;
+pub mod spans;
 pub mod structure;
 pub mod tagged;
 pub mod text;
 #[allow(clippy::all)]
 mod tables;
 
-pub use document::{Document, PageInfo};
+pub use document::{ContentPart, Document, PageInfo};
+pub use spans::{Line, PageBox, Span, TextOp};
 pub use error::{Error, Result};
 pub use object::{Dict, ObjRef, Object, Stream};
 
@@ -484,6 +486,34 @@ impl Document {
             return Err(Error::PageOutOfRange(index));
         }
         Ok(extract_page(self, index, opts))
+    }
+
+    /// The lines of one page (0-based) in reading order, each a list of
+    /// spans with their box, font, colour, render mode and the operation
+    /// that drew them. The order is [`Order::Geometry`]'s: what
+    /// `page_text_with` gives with it, line for line. A page that fails to
+    /// parse has no lines.
+    pub fn page_spans(&self, index: usize) -> Result<Vec<Line>> {
+        if index >= self.pages().len() {
+            return Err(Error::PageOutOfRange(index));
+        }
+        let read = std::panic::AssertUnwindSafe(|| text::page_runs_shown(self, &self.pages()[index]));
+        let Ok(runs) = std::panic::catch_unwind(read) else { return Ok(Vec::new()) };
+        let lay = std::panic::AssertUnwindSafe(|| {
+            self.fill_edge(index, Some(&runs));
+            let lo = index.saturating_sub(WINDOW);
+            let hi = (index + WINDOW).min(self.pages().len() - 1);
+            let edges: Vec<&repeats::Edge> = (lo..=hi).map(|j| self.edge(j)).collect();
+            let (out, placed) = layout::layout_among_spans(&runs, &edges, index - lo);
+            spans::lines(&runs, &out, &placed)
+        });
+        Ok(std::panic::catch_unwind(lay).unwrap_or_default())
+    }
+
+    /// The boxes and rotation of one page (0-based).
+    pub fn page_box(&self, index: usize) -> Result<PageBox> {
+        let p = self.pages().get(index).ok_or(Error::PageOutOfRange(index))?;
+        Ok(PageBox::new(p.media_box, p.crop_box, p.rotate))
     }
 
     /// Text of every page, in reading order. Pages that fail to parse come

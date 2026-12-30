@@ -48,6 +48,44 @@ A page read by position is compared with up to two pages either side of it to fi
 doc.extract_text(order="geometry")  # the output of versions before tag order
 ```
 
+## Spans and page boxes
+
+For a PDF, `spans(index)` returns the lines of one page in reading order, each with the spans of text in it and how they look. It uses the `"geometry"` order: joined with `\n`, the lines' `text` is `page_text(index, order="geometry")`.
+
+```python
+for line in doc.spans(0):
+    for span in line["spans"]:
+        if span["invisible"]:  # the text layer of a scan
+            continue
+        print(span["text"], span["font"], span["size"], hex(span["color"]), span["bbox"])
+```
+
+| Line key | What it holds |
+|---|---|
+| `text` | The line as the page text has it, with the spaces between its spans |
+| `bbox` | `(x0, y0, x1, y1)` around its spans |
+| `dir` | The baseline direction of its first span |
+| `spans` | Its spans, left to right as read |
+
+| Span key | What it holds |
+|---|---|
+| `text` | Text of one text-showing operation in one style |
+| `bbox` | The glyph box: the baseline plus the font's ascent and descent |
+| `origin`, `end` | Start and end of the baseline, text rise included |
+| `dir` | Unit vector along the baseline: `(1.0, 0.0)` for upright text |
+| `ascent`, `descent` | How far the font reaches above and below the baseline (`descent` is negative) |
+| `size` | Font size in points |
+| `font` | `/BaseFont` without a subset prefix such as `ABCDEF+` |
+| `font_flags` | The font descriptor's `/Flags` |
+| `bold`, `italic`, `serif`, `mono` | From the flags, `/FontWeight`, `/ItalicAngle` and the font name |
+| `color` | Fill colour as `0xRRGGBB`. Grey, CMYK and Lab are converted. |
+| `rise` | Text rise (`Ts`) in points: above 0 for a superscript drawn with it |
+| `render_mode` | `Tr`: 0 fill, 1 stroke, 2 both, 3 invisible, 4 to 7 the same and clip |
+| `invisible` | `render_mode` is 3 or 7 |
+| `op` | Where it was drawn: `stream` as `(object number, generation)` (`None` for a direct stream), and the `start` and `end` byte offsets of the `Tj`, `TJ`, `'` or `"` operation in that stream's decoded data |
+
+Coordinates are PDF user space: points, y up, before the page's `/Rotate`. `page_box(index)` gives what you need to turn them into what a viewer shows: `media_box`, `crop_box`, `rotate` (0, 90, 180 or 270, clockwise), and `width` and `height` of the crop box with the rotation applied. `page_size(index)` returns just `(width, height)`. Both raise `ValueError` on a text file.
+
 ## Functions
 
 For a quick one-off, these open the file, do one thing and close it.

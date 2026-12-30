@@ -36,6 +36,8 @@ It needs Rust 1.85 or later and has no C dependencies.
 | `doc.extract_text_with(&opts)` | `Vec<String>` | Every page, with `TextOptions` |
 | `doc.extract_text_parallel_with(n, &opts)` | `Vec<String>` | Same on `n` threads |
 | `doc.page_text_with(i, &opts)` | `Result<String>` | One page, with `TextOptions` |
+| `doc.page_spans(i)` | `Result<Vec<pdf::Line>>` | The lines of one page in reading order, with styled spans (PDF only) |
+| `doc.page_box(i)` | `Result<pdf::PageBox>` | Media box, crop box, rotation and shown size of one page (PDF only) |
 | `doc.as_pdf()` | `Option<&prasasti_pdf::Document>` | The PDF engine's own document, for its full API |
 
 A page read by position is compared with up to two pages either side of it to find its [running headers and footers](/docs/reading-order#headers-footers-and-page-numbers), so the first `page_text` of a page can read up to four neighbour pages. They are kept, so a loop over every page reads each page once, and so do a few loops or threads on one document: up to 16 pages read ahead are kept. A page read before the loop, and the neighbours it read, may be read again when the loop gets to them. So may a page read by its tags when a page after it is read by position.
@@ -60,6 +62,20 @@ let order: Order = "tags".parse()?; // auto, geometry or tags
 ```
 
 The calls without `_with` use the default options. Text files ignore them.
+
+## Spans
+
+`page_spans` returns a page's lines in the `Order::Geometry` order, line for line what `page_text_with` gives with it. Each `Line` has its `text`, `bbox`, `dir` and `spans`, and each `Span` has its text, glyph box, baseline, font (name, size, flags, bold, italic, serif, mono), fill colour as `0xRRGGBB`, rise, render mode, and `op`: the content stream and byte range of the operation that drew it.
+
+```rust
+for line in doc.page_spans(0)? {
+    for span in line.spans.iter().filter(|s| !s.invisible()) {
+        println!("{} {} {}pt #{:06x} {:?}", span.text, span.font, span.size, span.color, span.bbox);
+    }
+}
+```
+
+Coordinates are PDF user space: points, y up, before `/Rotate`. `page_box` gives the media box, crop box, rotation and the size as shown.
 
 ## Errors
 

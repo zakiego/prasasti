@@ -275,6 +275,7 @@ fn lay(page: &mut PageRuns, pieces: &[Piece], ids: &[u32]) -> String {
         runs: ids.iter().map(|&i| pieces[i as usize].run).collect(),
         rules: Vec::new(),
         marks: Vec::new(),
+        ..Default::default()
     };
     let s = layout::layout(&sub);
     page.text = sub.text;
@@ -670,6 +671,7 @@ impl Whole {
             runs: pieces.iter().map(|p| p.run).collect(),
             rules: std::mem::take(&mut page.rules),
             marks: Vec::new(),
+            ..Default::default()
         };
         let (text, spans) = layout::layout_spans(&sub);
         page.text = sub.text;

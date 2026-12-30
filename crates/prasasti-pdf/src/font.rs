@@ -227,6 +227,54 @@ pub struct Font {
     pub space_width: f32,
     pub ascent: f32,
     pub descent: f32,
+    /// `/BaseFont` without a subset prefix (`ABCDEF+`); empty when missing.
+    pub name: String,
+    /// `/Flags` of the font descriptor; 0 when there is none.
+    pub flags: u32,
+    pub style: FontStyle,
+}
+
+/// How a font looks, from its descriptor and its name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FontStyle {
+    pub bold: bool,
+    pub italic: bool,
+    /// Has serifs.
+    pub serif: bool,
+    /// Fixed pitch.
+    pub mono: bool,
+}
+
+/// Descriptor flags (PDF 32000-1, table 123).
+const FLAG_FIXED_PITCH: u32 = 1;
+const FLAG_SERIF: u32 = 1 << 1;
+const FLAG_ITALIC: u32 = 1 << 6;
+const FLAG_FORCE_BOLD: u32 = 1 << 18;
+
+/// `name` without a subset prefix: six capital letters and a plus.
+pub(crate) fn strip_subset(name: &str) -> &str {
+    let b = name.as_bytes();
+    if b.len() > 7 && b[6] == b'+' && b[..6].iter().all(u8::is_ascii_uppercase) { &name[7..] } else { name }
+}
+
+impl FontStyle {
+    /// From the descriptor's `/Flags`, `/FontWeight` and `/ItalicAngle`, and
+    /// the font name (a standard 14 font has no descriptor; many others leave
+    /// the flags at 0 or 32).
+    pub fn of(name: &str, flags: u32, weight: Option<f64>, italic_angle: Option<f64>) -> FontStyle {
+        let lower: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        let has = |w: &[&str]| w.iter().any(|k| lower.contains(k));
+        let bold = flags & FLAG_FORCE_BOLD != 0
+            || weight.is_some_and(|w| w >= 600.0)
+            || has(&["bold", "black", "heavy", "semibold", "demi", "extrab", "ultrab"]);
+        let italic = flags & FLAG_ITALIC != 0 || italic_angle.is_some_and(|a| a.abs() >= 1.0) || has(&["italic", "oblique", "slanted"]);
+        let mono = flags & FLAG_FIXED_PITCH != 0 || has(&["courier", "mono", "consola", "menlo", "typewriter", "fixed"]);
+        let sans = has(&["sans", "helvetica", "arial", "gothic", "grotesk", "verdana", "calibri", "segoe", "roboto"]);
+        let serif = !mono
+            && (flags & FLAG_SERIF != 0
+                || (!sans && has(&["times", "serif", "roman", "georgia", "garamond", "cambria", "minion", "palatino", "baskerville", "caslon", "cmr", "lmroman", "nimbusrom"])));
+        FontStyle { bold, italic, serif, mono }
+    }
 }
 
 impl Font {
@@ -242,6 +290,9 @@ impl Font {
             space_width: 0.25,
             ascent: 0.8,
             descent: -0.2,
+            name: String::new(),
+            flags: 0,
+            style: FontStyle::default(),
         }
     }
 
@@ -296,6 +347,15 @@ impl Font {
 
     fn descriptor(doc: &Document, dict: &Dict) -> Option<Dict> {
         doc.dict_get(dict, b"FontDescriptor").and_then(|o| o.as_dict().cloned())
+    }
+
+    /// Name, flags and style of a font whose descriptor is `fd`.
+    fn identity(doc: &Document, base_font: &str, fd: Option<&Dict>) -> (String, u32, FontStyle) {
+        let name = strip_subset(base_font).to_string();
+        let num = |k: &[u8]| fd.and_then(|d| doc.dict_get(d, k)).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+        let flags = num(b"Flags").map_or(0, |f| f.clamp(0.0, u32::MAX as f64) as u32);
+        let style = FontStyle::of(&name, flags, num(b"FontWeight"), num(b"ItalicAngle"));
+        (name, flags, style)
     }
 
     fn metrics_from_descriptor(fd: Option<&Dict>) -> (f32, f32) {
@@ -449,8 +509,15 @@ impl Font {
             let nz: Vec<f32> = widths.iter().copied().filter(|w| *w > 0.0).collect();
             space_width = if nz.is_empty() { 0.25 } else { nz.iter().sum::<f32>() / nz.len() as f32 * 0.45 };
         }
-        let (ascent, descent) = Self::metrics_from_descriptor(fd.as_ref());
-        Font { kind: Kind::Simple { uni: uni.into_boxed_slice(), widths }, vertical: false, space_width, ascent, descent }
+        let (mut ascent, mut descent) = Self::metrics_from_descriptor(fd.as_ref());
+        if type3 {
+            // glyph space is the font's own: its /FontBBox through /FontMatrix
+            if let Some((a, d)) = type3_extent(doc, dict) {
+                (ascent, descent) = (a, d);
+            }
+        }
+        let (name, flags, style) = Self::identity(doc, &base_font, fd.as_ref());
+        Font { kind: Kind::Simple { uni: uni.into_boxed_slice(), widths }, vertical: false, space_width, ascent, descent, name, flags, style }
     }
 
     fn load_type0(doc: &Document, dict: &Dict) -> Font {
@@ -527,6 +594,17 @@ impl Font {
         let to_unicode = Self::to_unicode(doc, dict);
         let fd = Self::descriptor(doc, &desc);
         let (ascent, descent) = Self::metrics_from_descriptor(fd.as_ref());
+        let base_font = dict
+            .get_name(b"BaseFont")
+            .or_else(|| desc.get_name(b"BaseFont"))
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_default();
+        // a Type0 name is often "Base-Identity-H": drop the CMap
+        let base_font = match base_font.rsplit_once('-') {
+            Some((b, cmap)) if cmap.starts_with("Identity") || cmap.starts_with("Uni") => b.to_string(),
+            _ => base_font,
+        };
+        let (name, flags, style) = Self::identity(doc, &base_font, fd.as_ref());
         let mut space_width = 0.0;
         // Find the code for U+0020 to learn the space width.
         if let Some(tu) = &to_unicode {
@@ -547,8 +625,28 @@ impl Font {
             space_width,
             ascent,
             descent,
+            name,
+            flags,
+            style,
         }
     }
+}
+
+/// Ascent and descent of a Type3 font per unit of font size: the top and
+/// bottom of its `/FontBBox` through its `/FontMatrix`. `None` when the box is
+/// missing or empty.
+fn type3_extent(doc: &Document, dict: &Dict) -> Option<(f32, f32)> {
+    let nums = |k: &[u8], n: usize| -> Option<Vec<f64>> {
+        let a = doc.dict_get(dict, k)?;
+        let v: Vec<f64> = a.as_array()?.iter().filter_map(|o| doc.resolve(o).as_f64()).collect();
+        (v.len() == n && v.iter().all(|x| x.is_finite())).then_some(v)
+    };
+    let bbox = nums(b"FontBBox", 4)?;
+    let m = nums(b"FontMatrix", 6).unwrap_or_else(|| vec![0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
+    let (lo, hi) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
+    let (a, d) = ((hi * m[3] + m[5]) as f32, (lo * m[3] + m[5]) as f32);
+    let (a, d) = if m[3] < 0.0 { (-d, -a) } else { (a, d) };
+    (a > d && a.is_finite() && d.is_finite()).then_some((a, d))
 }
 
 fn code_from_odd_name(n: &str) -> Option<Uni> {
@@ -615,6 +713,25 @@ mod tests {
         assert_eq!(standard_font_name("ABCDEF+Arial-BoldMT"), Some("Helvetica-Bold"));
         assert_eq!(standard_font_name("TimesNewRomanPS-ItalicMT"), Some("Times-Italic"));
         assert_eq!(standard_font_name("Times-Roman"), Some("Times-Roman"));
+    }
+
+    #[test]
+    fn styles_from_flags_and_names() {
+        let s = FontStyle::of("Times-BoldItalic", 0, None, None);
+        assert_eq!(s, FontStyle { bold: true, italic: true, serif: true, mono: false });
+        assert_eq!(FontStyle::of("Helvetica", 0, None, None), FontStyle::default());
+        let s = FontStyle::of("Courier-Oblique", 0, None, None);
+        assert!(s.mono && s.italic && !s.serif && !s.bold);
+        // flags win over a name that says nothing
+        let s = FontStyle::of("F12", FLAG_SERIF | FLAG_ITALIC | FLAG_FORCE_BOLD, None, None);
+        assert_eq!(s, FontStyle { bold: true, italic: true, serif: true, mono: false });
+        assert!(FontStyle::of("Foo", 0, Some(700.0), Some(-12.0)).bold);
+        assert!(FontStyle::of("Foo", 0, Some(700.0), Some(-12.0)).italic);
+        assert!(FontStyle::of("Foo", FLAG_FIXED_PITCH, None, None).mono);
+        assert!(!FontStyle::of("NotoSans-Regular", 0, None, None).serif);
+        assert_eq!(strip_subset("ABCDEF+Arial-BoldMT"), "Arial-BoldMT");
+        assert_eq!(strip_subset("Arial"), "Arial");
+        assert_eq!(strip_subset("abcdef+X"), "abcdef+X");
     }
 
     #[test]
