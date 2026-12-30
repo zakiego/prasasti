@@ -46,6 +46,23 @@ A page read by position is compared with up to two pages either side of it to fi
 doc.extractText(1, "geometry")  // the output of versions before tag order
 ```
 
+## Spans and page boxes
+
+For a PDF, `spans(index)` returns the lines of one page in reading order, each with the spans of text in it and how they look. It uses the `"geometry"` order: joined with `\n`, the lines' `text` is `pageText(index, "geometry")`.
+
+```js
+for (const line of doc.spans(0)) {
+  for (const span of line.spans) {
+    if (span.invisible) continue; // the text layer of a scan
+    console.log(span.text, span.font, span.size, span.color.toString(16), span.bbox);
+  }
+}
+```
+
+A line has `text`, `bbox`, `dir` and `spans`. A span has `text`, `bbox` (`[x0, y0, x1, y1]`, the baseline plus the font's ascent and descent), `origin` and `end` of the baseline, `dir`, `ascent`, `descent`, `size`, `font` (without a subset prefix), `fontFlags`, `bold`, `italic`, `serif`, `mono`, `color` (`0xRRGGBB`), `rise`, `renderMode`, `invisible`, and `op`: the content stream (`{ num, gen }`, or `null`) and the `start` and `end` byte offsets of the operation that drew it in that stream's decoded data. The [Python page](/docs/python#spans-and-page-boxes) describes each field.
+
+Coordinates are PDF user space: points, y up, before the page's `/Rotate`. `pageBox(index)` returns `{ mediaBox, cropBox, rotate, width, height }`, where `width` and `height` are the crop box with the rotation applied. Both throw on a text file.
+
 ## Functions
 
 ```js
