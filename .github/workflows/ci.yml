@@ -100,6 +100,42 @@ jobs:
           npx --yes -p @napi-rs/cli@3.11.1 napi build --platform --release
           node --test test/*.test.mjs
 
+  wasm:
+    name: WebAssembly (Node, workerd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # the CLI must match the wasm-bindgen crate in Cargo.lock
+      - name: Install wasm-bindgen
+        run: |
+          v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          name="wasm-bindgen-$v-x86_64-unknown-linux-musl"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/$name.tar.gz" -o "$RUNNER_TEMP/wb.tar.gz"
+          tar xzf "$RUNNER_TEMP/wb.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - run: crates/prasasti-wasm/build.sh
+      - name: Test in Node and in workerd (Miniflare)
+        working-directory: crates/prasasti-wasm
+        run: |
+          npm install --no-package-lock --no-audit --no-fund
+          node --test test/*.test.mjs
+      # Workers Free allows 10 ms of CPU per request: report where a 15-page
+      # paper stands, without failing the build on a slow runner
+      - name: CPU time on a 15-page paper
+        continue-on-error: true
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/paper.pdf" https://arxiv.org/pdf/1706.03762v7
+          echo "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697  $RUNNER_TEMP/paper.pdf" | sha256sum -c
+          { echo '```'; node crates/prasasti-wasm/test/cpu.mjs "$RUNNER_TEMP/paper.pdf" 30; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
   site:
     name: Site (typecheck, build)
     runs-on: ubuntu-latest
