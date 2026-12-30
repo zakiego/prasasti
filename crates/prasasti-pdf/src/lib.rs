@@ -676,6 +676,65 @@ mod tests {
     }
 
     #[test]
+    fn damaged_object_stream_naming_huge_objects() {
+        // The object stream's header turns to garbage after its two real
+        // entries and names object 2,859,647,208. Recovery once made a table
+        // entry for every number below it: 16 seconds and 4 GB of memory.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/damaged-objstm.pdf");
+        let doc = Document::open(path).unwrap();
+        assert!(doc.was_recovered());
+        assert!(doc.xref_len() < 100, "object table of {} entries", doc.xref_len());
+        assert_eq!(doc.extract_text(), vec!["Damaged but readable".to_string()]);
+    }
+
+    #[test]
+    fn object_numbers_past_the_limit_are_ignored() {
+        // an xref stream whose /Index starts at a huge object number
+        let mut pdf = make_pdf(&["BT /F1 12 Tf 72 700 Td (Still here) Tj ET"]);
+        let pos = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
+        pdf.truncate(pos);
+        let xref_at = pdf.len();
+        let row = [1u8, 0, 0, 0];
+        let dict = format!(
+            "7 0 obj\n<< /Type /XRef /Size 4000000001 /Index [4000000000 1] /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+            row.len()
+        );
+        pdf.extend_from_slice(dict.as_bytes());
+        pdf.extend_from_slice(&row);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+        let doc = Document::from_bytes(pdf).unwrap();
+        assert!(doc.xref_len() < 100, "object table of {} entries", doc.xref_len());
+        assert_eq!(doc.extract_text(), vec!["Still here".to_string()]);
+    }
+
+    #[test]
+    fn forms_painting_each_other_stop_at_the_page_budget() {
+        // 11 levels of forms that each paint the next 10 times: 10^10 leaves
+        let page = "BT /F1 12 Tf 72 720 Td (Before the forms) Tj ET /X Do";
+        let levels = 11;
+        let extra: Vec<String> = (0..levels)
+            .map(|k| {
+                if k == levels - 1 {
+                    form_xobject("BT /F1 10 Tf 72 700 Td (leaf) Tj ET", "")
+                } else {
+                    let body = ["/X Do"; 10].join(" ");
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /X {} 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+                        7 + k,
+                        body.len(),
+                        body
+                    )
+                }
+            })
+            .collect();
+        let pdf = make_pdf_ext(&[(page, "", "/XObject << /X 6 0 R >>")], &extra);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let runs = text::page_runs_within(&doc, &doc.pages()[0], 100_000);
+        assert!(runs.text.starts_with("Before the forms"));
+        assert!(runs.runs.len() < 100_000);
+    }
+
+    #[test]
     fn truncated_file_still_yields_pages() {
         let pdf = make_pdf(&[
             "BT /F1 12 Tf 72 700 Td (Page one text) Tj ET",

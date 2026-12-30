@@ -4,6 +4,11 @@
 
 use crate::object::{Dict, Object};
 
+/// The most bytes one filter writes. Past it the output is cut, like a
+/// damaged stream: a few kilobytes of chained Flate or LZW can otherwise
+/// expand to gigabytes.
+pub const MAX_DECODED: usize = 256 << 20;
+
 /// Apply one filter. Unknown or image-only filters (DCT, JPX, CCITT, JBIG2)
 /// return the input unchanged.
 pub fn decode(name: &[u8], data: &[u8], parms: Option<&Dict>) -> Vec<u8> {
@@ -57,11 +62,15 @@ fn inflate(data: &[u8], zlib_header: bool) -> Result<Vec<u8>, Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity((data.len() * 4).clamp(64, 1 << 26));
     loop {
         if out.capacity() - out.len() < 4096 {
-            out.reserve(out.capacity().max(8192));
+            out.reserve(out.capacity().max(8192).min(MAX_DECODED.saturating_sub(out.len()).max(4096)));
         }
         let before_in = d.total_in();
         let before_out = d.total_out();
         let input = &data[(before_in as usize).min(data.len())..];
+        if out.len() >= MAX_DECODED {
+            out.truncate(MAX_DECODED);
+            return Ok(out);
+        }
         match d.decompress_vec(input, &mut out, FlushDecompress::None) {
             Ok(Status::StreamEnd) => return Ok(out),
             Ok(_) => {
@@ -115,6 +124,10 @@ pub fn lzw(data: &[u8], early_change: bool) -> Vec<u8> {
         buf.reverse();
     };
     for &byte in data {
+        if out.len() >= MAX_DECODED {
+            out.truncate(MAX_DECODED);
+            return out;
+        }
         bitbuf = (bitbuf << 8) | byte as u32;
         bits += 8;
         while bits >= code_len {
@@ -232,7 +245,7 @@ pub fn ascii85(data: &[u8]) -> Vec<u8> {
 pub fn run_length(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * 2);
     let mut i = 0;
-    while i < data.len() {
+    while i < data.len() && out.len() < MAX_DECODED {
         let len = data[i];
         i += 1;
         if len == 128 {
