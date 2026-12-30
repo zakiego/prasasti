@@ -345,8 +345,18 @@ pub fn merge_rules(raw: Vec<Rule>, media: &[f64; 4]) -> Vec<Rule> {
         .collect()
 }
 
+/// What a `gs` operator sets that is tracked here.
+#[derive(Clone, Copy, Default)]
+struct ExtState {
+    line_width: Option<f64>,
+    stroke_alpha: Option<f64>,
+    fill_alpha: Option<f64>,
+}
+
 struct ResCache {
     fonts: HashMap<Vec<u8>, Arc<Font>>,
+    /// Line width and opacities of a named ExtGState.
+    ext: HashMap<Vec<u8>, ExtState>,
     /// MCID of a named property list (`NO_TAG` when it has none).
     props: HashMap<Vec<u8>, u32>,
     /// Named colour spaces of the resources.
@@ -356,7 +366,7 @@ struct ResCache {
 impl<'d> Interp<'d> {
     fn run(&mut self, content: &[u8], resources: &Dict, depth: u32) {
         let mut lx = ContentLexer::new(content);
-        let mut cache = ResCache { fonts: HashMap::new(), props: HashMap::new(), spaces: HashMap::new() };
+        let mut cache = ResCache { fonts: HashMap::new(), ext: HashMap::new(), props: HashMap::new(), spaces: HashMap::new() };
         let base_stack = self.stack.len();
         let base_mc = self.mc.len();
         loop {
@@ -600,8 +610,24 @@ impl<'d> Interp<'d> {
                 b"W" | b"W*" => self.clip_next = true,
                 b"gs" => {
                     if let Some(Operand::Name(a, b)) = ops.last() {
-                        let key = lx.bytes(*a, *b).to_vec();
-                        self.ext_gstate(resources, &key);
+                        let key = lx.bytes(*a, *b);
+                        let e = match cache.ext.get(key) {
+                            Some(e) => *e,
+                            None => {
+                                let e = self.lookup_ext_gstate(resources, key);
+                                cache.ext.insert(key.to_vec(), e);
+                                e
+                            }
+                        };
+                        if let Some(w) = e.line_width {
+                            self.gs.line_width = w;
+                        }
+                        if let Some(a) = e.stroke_alpha {
+                            self.gs.stroke_alpha = a;
+                        }
+                        if let Some(a) = e.fill_alpha {
+                            self.gs.fill_alpha = a;
+                        }
                     }
                 }
                 b"w" => self.gs.line_width = tail(1)[0],
@@ -800,7 +826,7 @@ impl<'d> Interp<'d> {
         if let Some(s) = Space::of_family(name) {
             return s;
         }
-        let Some(spaces) = self.doc.dict_get(resources, b"ColorSpace") else { return Space::Other };
+        let Some(spaces) = resources.get(b"ColorSpace").map(|o| self.doc.resolve_arc(o)) else { return Space::Other };
         let Some(sd) = spaces.as_dict() else { return Space::Other };
         let Some(entry) = sd.get(name) else { return Space::Other };
         self.space_of(&self.doc.resolve(entry))
@@ -836,23 +862,16 @@ impl<'d> Interp<'d> {
         }
     }
 
-    /// `gs`: the line width and the opacities of the ExtGState `name`.
-    fn ext_gstate(&mut self, resources: &Dict, name: &[u8]) {
-        let Some(states) = self.doc.dict_get(resources, b"ExtGState") else { return };
-        let Some(sd) = states.as_dict() else { return };
-        let Some(entry) = sd.get(name) else { return };
-        let o = self.doc.resolve(entry);
-        let Some(d) = o.as_dict() else { return };
-        let num = |k: &[u8]| self.doc.dict_get(d, k).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
-        if let Some(w) = num(b"LW") {
-            self.gs.line_width = w;
-        }
-        if let Some(a) = num(b"CA") {
-            self.gs.stroke_alpha = a;
-        }
-        if let Some(a) = num(b"ca") {
-            self.gs.fill_alpha = a;
-        }
+    /// The line width and the opacities of the ExtGState `name`. Read once
+    /// per name and content stream, without copying the resource dictionaries.
+    fn lookup_ext_gstate(&self, resources: &Dict, name: &[u8]) -> ExtState {
+        let none = ExtState::default();
+        let Some(states) = resources.get(b"ExtGState").map(|o| self.doc.resolve_arc(o)) else { return none };
+        let Some(entry) = states.as_dict().and_then(|sd| sd.get(name)) else { return none };
+        let o = self.doc.resolve_arc(entry);
+        let Some(d) = o.as_dict() else { return none };
+        let num = |k: &[u8]| d.get(k).and_then(|v| self.doc.resolve_arc(v).as_f64()).filter(|v| v.is_finite());
+        ExtState { line_width: num(b"LW"), stroke_alpha: num(b"CA"), fill_alpha: num(b"ca") }
     }
 
     fn next_line(&mut self) {
@@ -861,8 +880,8 @@ impl<'d> Interp<'d> {
     }
 
     fn lookup_font(&self, resources: &Dict, name: &[u8]) -> Arc<Font> {
-        let fonts = match self.doc.dict_get(resources, b"Font") {
-            Some(f) => f,
+        let fonts = match resources.get(b"Font") {
+            Some(f) => self.doc.resolve_arc(f),
             None => return self.fallback.clone(),
         };
         let Some(fd) = fonts.as_dict() else { return self.fallback.clone() };
@@ -874,7 +893,7 @@ impl<'d> Interp<'d> {
 
     /// The MCID of the property list `name` in the resources' `/Properties`.
     fn lookup_mcid(&self, resources: &Dict, name: &[u8]) -> u32 {
-        let Some(props) = self.doc.dict_get(resources, b"Properties") else { return NO_TAG };
+        let Some(props) = resources.get(b"Properties").map(|o| self.doc.resolve_arc(o)) else { return NO_TAG };
         let Some(pd) = props.as_dict() else { return NO_TAG };
         let Some(entry) = pd.get(name) else { return NO_TAG };
         let o = self.doc.resolve(entry);
@@ -975,9 +994,8 @@ impl<'d> Interp<'d> {
     }
 
     fn do_xobject(&mut self, resources: &Dict, name: &[u8], depth: u32) {
-        let Some(xobjs) = self.doc.dict_get(resources, b"XObject") else { return };
-        let Some(xd) = xobjs.as_dict() else { return };
-        let Some(entry) = xd.get(name) else { return };
+        let Some(xobjs) = resources.get(b"XObject").map(|o| self.doc.resolve_arc(o)) else { return };
+        let Some(entry) = xobjs.as_dict().and_then(|xd| xd.get(name)) else { return };
         let r = entry.as_ref();
         if let Some(r) = r {
             if self.forms.contains(&r) {
@@ -1000,7 +1018,7 @@ impl<'d> Interp<'d> {
             }
             _ => IDENTITY,
         };
-        let form_res = stream.dict.get(b"Resources").map(|o| self.doc.resolve(o)).and_then(|o| o.as_dict().cloned());
+        let form_res = stream.dict.get(b"Resources").map(|o| self.doc.resolve_arc(o));
         let saved = self.gs.clone();
         let saved_tm = (self.tm, self.tlm);
         // A form painted inside an MCID or an artifact belongs to it. One
@@ -1030,7 +1048,7 @@ impl<'d> Interp<'d> {
         if let Some(r) = r {
             self.forms.push(r);
         }
-        match &form_res {
+        match form_res.as_deref().and_then(|o| o.as_dict()) {
             Some(fr) => self.run(&content, fr, depth + 1),
             None => self.run(&content, resources, depth + 1),
         }
