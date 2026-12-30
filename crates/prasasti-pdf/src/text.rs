@@ -223,7 +223,21 @@ struct Interp<'d> {
     clip_next: bool,
     /// Rules before merging, at most `MAX_RAW_RULES`.
     raw: Vec<Rule>,
+    /// Work done on this page so far, and the most it may take: see
+    /// [`MAX_PAGE_WORK`].
+    work: u64,
+    budget: u64,
 }
+
+/// The most work one page may take: one unit per operator, plus one per 16
+/// bytes of every form XObject it paints. A page past it keeps the text read
+/// so far. Forms that paint each other many times over (12 levels of 10
+/// calls is 10^12 operators) would otherwise never finish. Real pages stay
+/// far below: the busiest page of the benchmark corpus is about 30,000.
+pub const MAX_PAGE_WORK: u64 = 20_000_000;
+/// The most runs one page keeps (about 150 MB with their text). Past it the
+/// page stops being read, like [`MAX_PAGE_WORK`].
+pub const MAX_PAGE_RUNS: usize = 1_000_000;
 
 /// Raw rules kept per page; past this the page is a drawing and the rest
 /// are not collected.
@@ -251,6 +265,11 @@ thread_local! {
 
 /// Extract positioned text runs from a page.
 pub fn page_runs(doc: &Document, page: &PageInfo) -> PageRuns {
+    page_runs_within(doc, page, MAX_PAGE_WORK)
+}
+
+/// [`page_runs`] with `budget` in place of [`MAX_PAGE_WORK`].
+pub(crate) fn page_runs_within(doc: &Document, page: &PageInfo, budget: u64) -> PageRuns {
     #[cfg(test)]
     READS.with(|r| r.set(r.get() + 1));
     let content = doc.page_content(page);
@@ -277,6 +296,8 @@ pub fn page_runs(doc: &Document, page: &PageInfo) -> PageRuns {
         subs: Vec::new(),
         clip_next: false,
         raw: Vec::new(),
+        work: 0,
+        budget,
     };
     let empty = Dict::new();
     let res = page.resources.as_ref().unwrap_or(&empty);
@@ -375,6 +396,10 @@ impl<'d> Interp<'d> {
                 Token::Op(op) => op,
                 Token::Eof => break,
             };
+            self.work += 1;
+            if self.work > self.budget {
+                break;
+            }
             let ops = &lx.operands;
             let num = |i: usize| -> f64 {
                 match ops.get(i) {
@@ -991,6 +1016,9 @@ impl<'d> Interp<'d> {
             }
         }
         self.out.runs.push(run);
+        if self.out.runs.len() >= MAX_PAGE_RUNS {
+            self.work = self.budget;
+        }
     }
 
     fn do_xobject(&mut self, resources: &Dict, name: &[u8], depth: u32) {
@@ -1008,6 +1036,10 @@ impl<'d> Interp<'d> {
             return;
         }
         let content = self.doc.decode_stream(stream);
+        self.work += content.len() as u64 / 16;
+        if self.work > self.budget {
+            return;
+        }
         let matrix: Matrix = match stream.dict.get(b"Matrix").map(|o| self.doc.resolve(o)) {
             Some(Object::Array(a)) if a.len() == 6 => {
                 let mut m = [0.0; 6];

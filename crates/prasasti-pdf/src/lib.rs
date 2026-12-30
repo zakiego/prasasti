@@ -708,6 +708,33 @@ mod tests {
     }
 
     #[test]
+    fn forms_painting_each_other_stop_at_the_page_budget() {
+        // 11 levels of forms that each paint the next 10 times: 10^10 leaves
+        let page = "BT /F1 12 Tf 72 720 Td (Before the forms) Tj ET /X Do";
+        let levels = 11;
+        let extra: Vec<String> = (0..levels)
+            .map(|k| {
+                if k == levels - 1 {
+                    form_xobject("BT /F1 10 Tf 72 700 Td (leaf) Tj ET", "")
+                } else {
+                    let body = ["/X Do"; 10].join(" ");
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /X {} 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+                        7 + k,
+                        body.len(),
+                        body
+                    )
+                }
+            })
+            .collect();
+        let pdf = make_pdf_ext(&[(page, "", "/XObject << /X 6 0 R >>")], &extra);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let runs = text::page_runs_within(&doc, &doc.pages()[0], 100_000);
+        assert!(runs.text.starts_with("Before the forms"));
+        assert!(runs.runs.len() < 100_000);
+    }
+
+    #[test]
     fn truncated_file_still_yields_pages() {
         let pdf = make_pdf(&[
             "BT /F1 12 Tf 72 700 Td (Page one text) Tj ET",
