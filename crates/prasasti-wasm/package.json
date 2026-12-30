@@ -1,0 +1,16 @@
+{
+  "name": "prasasti-wasm",
+  "version": "0.1.1",
+  "private": true,
+  "description": "WebAssembly build of prasasti's PDF engine, for browsers and Cloudflare Workers",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "build": "./build.sh",
+    "test": "node --test test/*.test.mjs",
+    "cpu": "node test/cpu.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261217.1"
+  }
+}

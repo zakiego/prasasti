@@ -1,0 +1,19 @@
+[package]
+name = "prasasti-wasm"
+description = "WebAssembly build of prasasti's PDF engine, for browsers and Cloudflare Workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+prasasti-pdf = { path = "../prasasti-pdf", version = "0.1.1", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "0.2.131"
