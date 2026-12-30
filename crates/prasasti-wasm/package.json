@@ -11,6 +11,6 @@
     "cpu": "node test/cpu.mjs"
   },
   "devDependencies": {
-    "miniflare": "5.20261217.1"
+    "miniflare": "4.20260730.0"
   }
 }

@@ -12,8 +12,12 @@ test("open, extract and read spans in workerd", async () => {
     modules: true,
     modulesRoot: fileURLToPath(new URL("..", import.meta.url)),
     scriptPath: fileURLToPath(new URL("./worker.mjs", import.meta.url)),
-    modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
-    compatibilityDate: "2026-12-01",
+    // wasm-bindgen writes an ES module with a .js name
+    modulesRules: [
+      { type: "ESModule", include: ["**/*.js"] },
+      { type: "CompiledWasm", include: ["**/*.wasm"] },
+    ],
+    compatibilityDate: "2026-07-01",
   });
   try {
     const res = await mf.dispatchFetch("http://localhost/", { method: "POST", body: hello });
